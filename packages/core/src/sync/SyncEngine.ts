@@ -664,6 +664,10 @@ export class SyncEngine {
 
     this.unsubscribeCookies = this.browser.onCookieChanged((event) => {
       if (!this.runtime) return;
+      // Hardening: drop change events for sites the user never opted into
+      // before they are processed or stored anywhere.
+      const siteKey = resolveSiteKey(event.cookie.domain, this.runtime.meta.rules.ssoGroups);
+      if (!siteKey || !this.isSiteManagedOrRemotelyTracked(this.runtime, siteKey)) return;
       this.changeDetector.handleCookieChange(event);
     });
 
@@ -1956,9 +1960,7 @@ export class SyncEngine {
     if (explicitInitialSet?.has(siteKey)) {
       return true;
     }
-    if (rt.meta.space.settings.syncScopeMode !== 'managed_only') {
-      return true;
-    }
+    // Hardening: always managed_only; all_sites mode is disabled in this fork.
     const hasRemoteTrack = Object.values(rt.tracks).some(
       (t) => t.siteKey === siteKey && !t.ephemeral?.localOnly,
     );
@@ -1976,6 +1978,68 @@ export class SyncEngine {
       return true;
     }
     return false;
+  }
+
+
+  /**
+   * Hardening: siteKeys the user explicitly opted into (bound locally or
+   * remotely tracked), plus any explicit set passed by the caller (e.g.
+   * sites being added right now). Everything else must not be read.
+   */
+  private managedSiteKeys(
+    rt: LoadedSpaceRuntime,
+    explicit?: ReadonlySet<string>,
+  ): Set<string> {
+    const keys = new Set<string>(explicit ?? []);
+    for (const [siteKey, binding] of Object.entries(rt.meta.localDevice.siteBindings)) {
+      if (binding.state === 'UNMANAGED' || binding.state === 'BLACKLISTED') continue;
+      if (
+        binding.trackId ||
+        binding.state === 'PENDING_CHOICE' ||
+        Object.values(rt.tracks).some((track) => track.siteKey === siteKey)
+      ) {
+        keys.add(siteKey);
+      }
+    }
+    for (const track of Object.values(rt.tracks)) {
+      if (!track.ephemeral?.localOnly) keys.add(track.siteKey);
+    }
+    return keys;
+  }
+
+  /**
+   * Hardening: read cookies ONLY for managed domains, one domain at a
+   * time. Replaces the former full-jar getAllCookies() reads so cookies
+   * of sites the user never opted into are never read at all.
+   */
+  private async getManagedCookies(
+    rt: LoadedSpaceRuntime | null,
+    explicit?: ReadonlySet<string>,
+  ): Promise<BrowserCookieInput[]> {
+    if (!rt) return [];
+    const siteKeys = this.managedSiteKeys(rt, explicit);
+    const domains = new Set<string>();
+    for (const siteKey of siteKeys) {
+      domains.add(siteKey);
+      for (const group of rt.meta.rules.ssoGroups ?? []) {
+        if (normalizeDomain(group.primarySiteKey) === siteKey) {
+          for (const d of group.domains) domains.add(normalizeDomain(d));
+        }
+      }
+    }
+    const seen = new Set<string>();
+    const out: BrowserCookieInput[] = [];
+    for (const domain of domains) {
+      if (!domain) continue;
+      const cookies = await this.browser.getAllCookies({ domain });
+      for (const c of cookies) {
+        const key = `${c.storeId ?? ''}|${c.domain}|${c.path}|${c.name}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(c);
+      }
+    }
+    return out;
   }
 
   private async reEvaluatePendingDecisionsInternal(
@@ -2695,8 +2759,8 @@ export class SyncEngine {
       if (normalized) initialManagedSet.add(normalized);
     }
 
-    // Step 2: Scan local browser cookies & run SiteDiscoveryEngine across local ∪ remote sites
-    const allLocalCookies = await this.browser.getAllCookies();
+    // Step 2: Read cookies ONLY for opted-in / remotely tracked sites (hardening)
+    const allLocalCookies = await this.getManagedCookies(rt, initialManagedSet);
     const localCookiesBySite = new Map<string, BrowserCookieInput[]>();
     for (const c of allLocalCookies) {
       const siteKey = resolveSiteKey(c.domain, rt.meta.rules.ssoGroups);
@@ -4139,7 +4203,7 @@ export class SyncEngine {
         return 0;
       }
 
-      const allCookies = await this.browser.getAllCookies();
+      const allCookies = await this.getManagedCookies(rt);
       const nowSec = this.now() / 1000;
       let recoveredCount = 0;
 
@@ -4262,6 +4326,9 @@ export class SyncEngine {
     rt.meta.space.settings = {
       ...rt.meta.space.settings,
       ...patch,
+      // Hardening: all_sites and unlocked DEK persistence cannot be re-enabled.
+      syncScopeMode: 'managed_only',
+      sessionLockEnabled: true,
       devicePolicies:
         patch.devicePolicies !== undefined
           ? { ...patch.devicePolicies }
@@ -6348,7 +6415,7 @@ export class SyncEngine {
         }
       }
 
-      const allLocalCookies = candidateSites.size > 0 ? await this.browser.getAllCookies() : [];
+      const allLocalCookies = candidateSites.size > 0 ? await this.getManagedCookies(rt) : [];
 
       for (const siteKey of candidateSites) {
         if (options.siteKeyFilter && siteKey !== options.siteKeyFilter) continue;
@@ -6868,7 +6935,7 @@ export class SyncEngine {
     // Clean Track Switch: remove stale browser cookies for siteKey not present in target track
     if (options.cleanStale && shouldApplyCookies) {
       const targetKeys = new Set(liveTrackCookies.map((c) => buildEchoCookieKey(c)));
-      const browserCookies = await this.browser.getAllCookies();
+      const browserCookies = await this.getManagedCookies(rt);
       for (const bc of browserCookies) {
         if (!domainMatchesSiteKey(bc.domain, siteKey, rt.meta.rules.ssoGroups)) continue;
         if (rt.meta.space.settings.filterAnalyticsNoiseCookies && isAnalyticsNoiseCookie(bc.name)) {
@@ -7889,6 +7956,7 @@ export class SyncEngine {
 
   async getPageMountConfig(origin: string): Promise<{
     acknowledged: boolean;
+    managed: boolean;
     syncSessionStorage: boolean;
     sessionStorageKeyAllowlist?: string[];
     syncIndexedDb: boolean;
@@ -7907,6 +7975,7 @@ export class SyncEngine {
     ) {
       return {
         acknowledged: true,
+        managed: false,
         syncSessionStorage: false,
         syncIndexedDb: false,
         indexedDbMaxTotalBytes: DEFAULT_INDEXEDDB_MAX_TOTAL_BYTES,
@@ -7950,6 +8019,7 @@ export class SyncEngine {
 
     return {
       acknowledged: true,
+      managed: managed || envSourceNeedsSs,
       syncSessionStorage,
       sessionStorageKeyAllowlist: policy.sessionStorageKeyAllowlist,
       syncIndexedDb,
@@ -9103,7 +9173,7 @@ export class SyncEngine {
     reason: string,
   ): Promise<SafetyUndoPoint> {
     const nowMs = this.now();
-    const allCookies = await this.browser.getAllCookies();
+    const allCookies = await this.getManagedCookies(rt);
     const siteCookies = allCookies.filter((c) =>
       domainMatchesSiteKey(c.domain, siteKey, rt.meta.rules.ssoGroups),
     );
@@ -9204,7 +9274,7 @@ export class SyncEngine {
     const remoteTracks = Object.values(rt.tracks).filter(
       (t) => t.siteKey === siteKey && !t.ephemeral?.localOnly,
     );
-    const allLocalCookies = await this.browser.getAllCookies();
+    const allLocalCookies = await this.getManagedCookies(rt);
     const localSiteCookies = allLocalCookies.filter(
       (c) =>
         domainMatchesSiteKey(c.domain, siteKey, rt.meta.rules.ssoGroups) &&
@@ -9416,7 +9486,7 @@ export class SyncEngine {
     const track = rt.tracks[trackId];
     if (!track || track.siteKey !== siteKey) return false;
 
-    const allCookies = await this.browser.getAllCookies();
+    const allCookies = await this.getManagedCookies(rt);
     const nowSec = this.now() / 1000;
     let mutated = false;
 
@@ -9837,7 +9907,7 @@ export class SyncEngine {
         existingSorted.reduce((max, t) => Math.max(max, t.sortOrder ?? 0), 0) + 1;
 
       const newTrackId = randomId('trk');
-      const allLocalCookies = await this.browser.getAllCookies();
+      const allLocalCookies = await this.getManagedCookies(rt);
       const localSiteCookies = allLocalCookies.filter(
         (c) =>
           domainMatchesSiteKey(c.domain, normSiteKey, rt.meta.rules.ssoGroups) &&
@@ -9903,7 +9973,7 @@ export class SyncEngine {
 
       const nowMs = this.now();
       const nowSec = nowMs / 1000;
-      const allLocalCookies = await this.browser.getAllCookies();
+      const allLocalCookies = await this.getManagedCookies(rt);
       const localSiteCookies = allLocalCookies.filter(
         (c) =>
           (c.session || c.expirationDate === undefined || c.expirationDate > nowSec) &&
@@ -10323,7 +10393,7 @@ export class SyncEngine {
       domainMatchesSiteKey(c.domain, siteKey, rt.meta.rules.ssoGroups),
     );
     this.postTrackSwitchLeaveMuteUntil.set(siteKey, this.now() + 2_500);
-    const jar = await this.browser.getAllCookies();
+    const jar = await this.getManagedCookies(rt);
     for (const bc of jar) {
       if (!domainMatchesSiteKey(bc.domain, siteKey, rt.meta.rules.ssoGroups)) continue;
       if (rt.meta.space.settings.filterAnalyticsNoiseCookies && isAnalyticsNoiseCookie(bc.name)) {
@@ -10889,7 +10959,7 @@ export class SyncEngine {
       ? rt.meta.space.settings.filterAnalyticsNoiseCookies
       : DEFAULT_SPACE_SETTINGS.filterAnalyticsNoiseCookies;
 
-    const allCookies = await this.browser.getAllCookies();
+    const allCookies = await this.getManagedCookies(rt);
     const grouped = new Map<string, { cookieCount: number; domains: Set<string> }>();
 
     for (const c of allCookies) {
@@ -10967,7 +11037,10 @@ export class SyncEngine {
         }
       }
       const nowMs = this.now();
-      const allLocalCookies = await this.browser.getAllCookies();
+      const allLocalCookies = await this.getManagedCookies(
+        rt,
+        new Set(siteKeys.map((k) => resolveSiteKey(k, rt.meta.rules.ssoGroups) || normalizeDomain(k))),
+      );
 
       const originsBySite = new Map<string, Set<string>>();
       try {
@@ -12932,7 +13005,7 @@ export class SyncEngine {
           }
         }
 
-        const allLiveCookies = await this.browser.getAllCookies();
+        const allLiveCookies = await this.getManagedCookies(rt);
         for (const bc of allLiveCookies) {
           const bcNorm = normalizeDomain(bc.domain);
           const matchesSrc =
@@ -14029,7 +14102,7 @@ export class SyncEngine {
       );
 
       // Remove current browser cookies for point.siteKey
-      const currentCookies = await this.browser.getAllCookies();
+      const currentCookies = await this.getManagedCookies(rt);
       for (const bc of currentCookies) {
         if (!domainMatchesSiteKey(bc.domain, point.siteKey, rt.meta.rules.ssoGroups)) continue;
         this.echoSuppressor.registerCookieMutation(
@@ -15758,7 +15831,7 @@ export class SyncEngine {
       }
 
       if (targetTrack.trackId === boundTrackId) {
-        const allLive = await this.browser.getAllCookies();
+        const allLive = await this.getManagedCookies(rt);
         const targetHost = rawTargetUrl ? normalizeDomain(rawTargetUrl) : '';
         for (const c of allLive) {
           if (
@@ -15784,7 +15857,7 @@ export class SyncEngine {
       }
     } else {
       liveFallback = true;
-      const allLive = await this.browser.getAllCookies();
+      const allLive = await this.getManagedCookies(rt);
       const targetHost = rawTargetUrl ? normalizeDomain(rawTargetUrl) : '';
       for (const c of allLive) {
         if (
@@ -15882,7 +15955,7 @@ export class SyncEngine {
       }
     }
     if (!request.trackId || targetTrack?.trackId === boundTrackId) {
-      const liveJar = await this.browser.getAllCookies();
+      const liveJar = await this.getManagedCookies(rt);
       for (const c of liveJar) {
         if (domainMatchesSiteKey(c.domain, siteKey, ssoGroups)) {
           addShareCookie(c);
